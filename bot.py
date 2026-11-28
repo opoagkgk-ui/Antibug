@@ -2,8 +2,8 @@ import re
 import json
 import os
 import unicodedata
-from datetime import datetime, timedelta
-from telegram import ChatPermissions, Update, InlineKeyboardButton, InlineKeyboardMarkup
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     filters, ContextTypes
@@ -14,7 +14,6 @@ API_TOKEN = os.environ.get("API_TOKEN")
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 
 MAX_WORD_LEN = 80
-MUTE_SECONDS = 600
 LOG_FILE = "violations.json"
 ADMINS_FILE = "admins.json"
 # ================
@@ -25,7 +24,7 @@ if OWNER_ID == 0:
     raise SystemExit("Не задана переменная окружения OWNER_ID")
 
 HELP_TEXT = (
-    "Анти-буг v1.1\n"
+    "Анти-буг v1.2\n"
     "Анти бугульма бот, эксклжзивно созданный для чатов которым не нужна бугульма\n"
     "Изначально созданно для чата https://t.me/dou_ubleee\n"
     "От @owuum\n"
@@ -113,28 +112,47 @@ def is_anagram(word: str) -> bool:
 def is_bugulma(norm_text: str) -> bool:
     if PATTERN.search(norm_text):
         return True
+
     letters_only = re.sub(r"[^а-я]", "", norm_text)
     letters_only = collapse_repeats(letters_only)
     if "бугульм" in letters_only:
         return True
+
     words = re.findall(r"[а-я]+", norm_text)
     for w in words:
         if w in SAFE_WORDS:
             continue
-        if len(w) < 5 or len(w) > 15:
+        if len(w) < 6 or len(w) > 12:
             continue
-        if levenshtein(w, TARGET) <= 2:
+        if not (w.startswith("бу") or "гуль" in w):
+            continue
+
+        if levenshtein(w, TARGET) <= 1:
             return True
         if is_anagram(w):
             return True
         skeleton = re.sub(r"[аеёиоуыэюяьъ]", "", w)
         if skeleton == TARGET_SKELETON:
             return True
-        if 7 <= len(w) <= 10:
-            common = sum(1 for c in w if c in TARGET_SET)
-            if common >= 6 and abs(len(w) - len(TARGET)) <= 2:
-                return True
+
     return False
+
+
+def replace_bugulma(original: str) -> str:
+    """Разбиваем текст на куски и заменяем те слова, которые ловит фильтр."""
+    parts = re.split(r"(\s+)", original)
+    result = []
+    for part in parts:
+        if not part or part.isspace():
+            result.append(part)
+            continue
+        
+        norm_part = normalize(part)
+        if is_bugulma(norm_part):
+            result.append("жопа")
+        else:
+            result.append(part)
+    return "".join(result)
 
 
 # ---------- ФАЙЛЫ ----------
@@ -163,7 +181,6 @@ def save_log(data: list) -> None:
 
 
 def load_admins() -> dict:
-    """{chat_id_str: [user_id, ...]}"""
     return load_json(ADMINS_FILE, {})
 
 
@@ -178,7 +195,6 @@ def is_bot_owner(user_id: int) -> bool:
 
 
 async def is_chat_creator(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
-    """Проверяем, что юзер — создатель чата."""
     chat_id = update.effective_chat.id
     try:
         member = await context.bot.get_chat_member(chat_id, user_id)
@@ -193,7 +209,6 @@ def is_bot_admin(chat_id: int, user_id: int) -> bool:
 
 
 async def can_manage(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
-    """Владелец бота ИЛИ создатель чата ИЛИ назначенный админ бота."""
     if is_bot_owner(user_id):
         return True
     if await is_chat_creator(update, context, user_id):
@@ -216,11 +231,10 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("📋 Список нарушителей", callback_data="viol_list")],
-        [InlineKeyboardButton("🔓 Размутить всех", callback_data="unmute_all")],
         [InlineKeyboardButton("🗑 Очистить лог", callback_data="clear_log")],
     ])
     await update.message.reply_text(
-        "🛠 Админ-панель Анти-буг v1.1\nДоступ только для владельца бота.",
+        "🛠 Админ-панель Анти-буг v1.2\nДоступ только для владельца бота.",
         reply_markup=kb,
     )
 
@@ -246,33 +260,6 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             )
         await query.edit_message_text("\n".join(lines))
 
-    elif data == "unmute_all":
-        log = load_log()
-        if not log:
-            await query.edit_message_text("Некого размучивать — лог пуст.")
-            return
-        chat_ids = {v.get("chat_id") for v in log if v.get("chat_id")}
-        count = 0
-        for chat_id in chat_ids:
-            for v in log:
-                if v.get("chat_id") != chat_id:
-                    continue
-                try:
-                    await context.bot.restrict_chat_member(
-                        chat_id=chat_id,
-                        user_id=v["user_id"],
-                        permissions=ChatPermissions(
-                            can_send_messages=True,
-                            can_send_media_messages=True,
-                            can_send_other_messages=True,
-                            can_add_web_page_previews=True,
-                        ),
-                    )
-                    count += 1
-                except Exception:
-                    pass
-        await query.edit_message_text(f"🔓 Размучено: {count}")
-
     elif data == "clear_log":
         save_log([])
         await query.edit_message_text("🗑 Лог очищен.")
@@ -281,7 +268,6 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # ---------- НАЗНАЧЕНИЕ АДМИНОВ БОТА ----------
 
 async def promote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ /promote — назначает админа бота. Только OWNER или создатель чата. """
     user_id = update.effective_user.id
     if not await can_manage(update, context, user_id):
         await update.message.reply_text("❌ Нет прав.")
@@ -308,7 +294,6 @@ async def promote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def demote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """ /demote — снимает админа бота. Только OWNER или создатель чата. """
     user_id = update.effective_user.id
     if not await can_manage(update, context, user_id):
         await update.message.reply_text("❌ Нет прав.")
@@ -342,55 +327,7 @@ async def admins_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await update.message.reply_text("\n".join(lines))
 
 
-# ---------- РАЗМУТ ПО КНОПКЕ ----------
-
-async def unmute_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    data = query.data  # unmute:<chat_id>:<user_id>
-    try:
-        _, chat_id_s, user_id_s = data.split(":")
-        chat_id = int(chat_id_s)
-        target_id = int(user_id_s)
-    except Exception:
-        await query.answer("Ошибка данных", show_alert=True)
-        return
-
-    # Проверка прав
-    clicker = query.from_user.id
-    allowed = is_bot_owner(clicker) or is_bot_admin(chat_id, clicker)
-    if not allowed:
-        # Проверим, создатель ли он
-        try:
-            member = await context.bot.get_chat_member(chat_id, clicker)
-            if member.status == "creator":
-                allowed = True
-        except Exception:
-            pass
-    if not allowed:
-        await query.answer("Нет прав", show_alert=True)
-        return
-
-    try:
-        await context.bot.restrict_chat_member(
-            chat_id=chat_id,
-            user_id=target_id,
-            permissions=ChatPermissions(
-                can_send_messages=True,
-                can_send_media_messages=True,
-                can_send_other_messages=True,
-                can_add_web_page_previews=True,
-            ),
-        )
-        await query.answer("Размучен")
-        try:
-            await query.edit_message_text("🔓 Нарушитель размучен.")
-        except Exception:
-            pass
-    except Exception as e:
-        await query.answer(f"Ошибка: {e}", show_alert=True)
-
-
-# ---------- ОСНОВНАЯ ПРОВЕРКА ----------
+# ---------- ОСНОВНАЯ ПРОВЕРКА (ЗАМЕНА ВМЕСТО МУТА) ----------
 
 async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
@@ -414,14 +351,19 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     message_id = update.message.message_id
 
     try:
+        # 1. Удаляем оригинал
         await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
-        await context.bot.restrict_chat_member(
+
+        # 2. Формируем исправленный текст
+        fixed = replace_bugulma(original)
+
+        # 3. Отправляем от имени бота с упоминанием автора
+        await context.bot.send_message(
             chat_id=chat_id,
-            user_id=user.id,
-            permissions=ChatPermissions(can_send_messages=False),
-            until_date=MUTE_SECONDS,
+            text=f"👤 {user.full_name}: {fixed}"
         )
 
+        # 4. Логируем
         log = load_log()
         log.append({
             "user_id": user.id,
@@ -429,28 +371,14 @@ async def check_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             "chat_id": chat_id,
             "text": original[:80],
             "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "until": (datetime.now() + timedelta(seconds=MUTE_SECONDS)).isoformat(),
         })
         save_log(log)
 
-        # Сообщение в чат с кнопкой размута
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(
-                "🔓 Размутить",
-                callback_data=f"unmute:{chat_id}:{user.id}",
-            )]
-        ])
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=(
-                "🚫 !Найден запрет!\n"
-                f"👤 {user.full_name} замучен на 10 минут.\n"
-                "Нажмите кнопку, чтобы размутить."
-            ),
-            reply_markup=kb,
-        )
     except Exception as e:
-        print(f"Ошибка: {e}")
+        try:
+            await context.bot.send_message(chat_id, f"⚠️ Ошибка: {e}")
+        except Exception:
+            print(f"Ошибка: {e}")
 
 
 def main() -> None:
@@ -460,8 +388,7 @@ def main() -> None:
     app.add_handler(CommandHandler("promote", promote))
     app.add_handler(CommandHandler("demote", demote))
     app.add_handler(CommandHandler("admins", admins_list))
-    app.add_handler(CallbackQueryHandler(admin_callback, pattern="^(viol_list|unmute_all|clear_log)$"))
-    app.add_handler(CallbackQueryHandler(unmute_callback, pattern=r"^unmute:-?\d+:\d+$"))
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern="^(viol_list|clear_log)$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, check_message))
     app.run_polling()
 
